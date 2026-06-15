@@ -24,11 +24,15 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"os"
+	"os/exec"
 	"path"
 	"path/filepath"
+	"strings"
 	"time"
 
 	barmanArchiver "github.com/cloudnative-pg/barman-cloud/pkg/archiver"
+	"github.com/cloudnative-pg/machinery/pkg/execlog"
 	"github.com/cloudnative-pg/machinery/pkg/fileutils"
 	walUtils "github.com/cloudnative-pg/machinery/pkg/fileutils/wals"
 	"github.com/cloudnative-pg/machinery/pkg/log"
@@ -47,6 +51,8 @@ import (
 // errSwitchoverInProgress is raised when there is a switchover in progress
 // and the new primary have not completed the promotion
 var errSwitchoverInProgress = fmt.Errorf("switchover in progress, refusing archiving")
+
+const customWALArchiveCommandAnnotation = utils.AlphaMetadataNamespace + "/walArchiveCommand"
 
 // ErrMissingWALArchiverPlugin is raised when we try to archive a WAL
 // file with a CNPG-i plugin whose socket does not exist.
@@ -162,6 +168,10 @@ func internalRun(
 	contextLog := log.FromContext(ctx)
 	startTime := time.Now()
 
+	if commandTemplate := getCustomWALArchiveCommand(cluster); commandTemplate != "" {
+		return runCustomWALArchiveCommand(ctx, commandTemplate, pgData, walName)
+	}
+
 	// We allow plugins to archive WALs even if there is no plugin
 	// directly enabled by the user, to retain compatibility with
 	// the old API.
@@ -262,6 +272,51 @@ func internalRun(
 	// The other errors are related to WAL files that were pre-archived as
 	// a performance optimization and are just logged
 	return walStatus[0].Err
+}
+
+func getCustomWALArchiveCommand(cluster *apiv1.Cluster) string {
+	if cluster == nil || cluster.Annotations == nil {
+		return ""
+	}
+
+	return strings.TrimSpace(cluster.Annotations[customWALArchiveCommandAnnotation])
+}
+
+func runCustomWALArchiveCommand(
+	ctx context.Context,
+	commandTemplate string,
+	pgData string,
+	walName string,
+) error {
+	contextLogger := log.FromContext(ctx)
+
+	walPath := postgres.BuildWALPath(pgData, walName)
+	command := renderCustomWALArchiveCommand(commandTemplate, pgData, walName, walPath)
+	contextLogger.Info("Running custom WAL archive command",
+		"annotation", customWALArchiveCommandAnnotation,
+		"walName", walName,
+		"walPath", walPath,
+		"command", command,
+	)
+
+	cmd := exec.CommandContext(ctx, "/bin/sh", "-c", command) // #nosec G204
+	cmd.Dir = pgData
+	cmd.Env = os.Environ()
+	return execlog.RunBuffering(cmd, "custom-wal-archive")
+}
+
+func renderCustomWALArchiveCommand(commandTemplate, pgData, walName, walPath string) string {
+	return strings.NewReplacer(
+		"%%", "%",
+		"%p", shellQuote(walPath),
+		"%f", shellQuote(filepath.Base(walPath)),
+		"%r", shellQuote(walName),
+		"%d", shellQuote(pgData),
+	).Replace(commandTemplate)
+}
+
+func shellQuote(value string) string {
+	return "'" + strings.ReplaceAll(value, "'", "'\\''") + "'"
 }
 
 func getMaxResult(cluster *apiv1.Cluster) int {

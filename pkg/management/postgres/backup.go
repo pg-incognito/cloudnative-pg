@@ -23,14 +23,17 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/exec"
 	"reflect"
 	"slices"
+	"strings"
 	"time"
 
 	barmanBackup "github.com/cloudnative-pg/barman-cloud/pkg/backup"
 	barmanCatalog "github.com/cloudnative-pg/barman-cloud/pkg/catalog"
 	barmanCommand "github.com/cloudnative-pg/barman-cloud/pkg/command"
 	barmanCredentials "github.com/cloudnative-pg/barman-cloud/pkg/credentials"
+	"github.com/cloudnative-pg/machinery/pkg/execlog"
 	"github.com/cloudnative-pg/machinery/pkg/fileutils"
 	"github.com/cloudnative-pg/machinery/pkg/log"
 	pgTime "github.com/cloudnative-pg/machinery/pkg/postgres/time"
@@ -46,6 +49,7 @@ import (
 	"github.com/cloudnative-pg/cloudnative-pg/pkg/postgres"
 	"github.com/cloudnative-pg/cloudnative-pg/pkg/resources"
 	"github.com/cloudnative-pg/cloudnative-pg/pkg/resources/status"
+	"github.com/cloudnative-pg/cloudnative-pg/pkg/utils"
 
 	// this is needed to correctly open the sql connection with the pgx driver
 	_ "github.com/jackc/pgx/v5/stdlib"
@@ -59,15 +63,21 @@ var retryUntilWalArchiveWorking = wait.Backoff{
 
 // BackupCommand represent a backup command that is being executed
 type BackupCommand struct {
-	Cluster      *apiv1.Cluster
-	Backup       *apiv1.Backup
-	Client       client.Client
-	Recorder     record.EventRecorder
-	Env          []string
-	Log          log.Logger
-	Instance     *Instance
-	barmanBackup *barmanBackup.Command
+	Cluster               *apiv1.Cluster
+	Backup                *apiv1.Backup
+	Client                client.Client
+	Recorder              record.EventRecorder
+	Env                   []string
+	Log                   log.Logger
+	Instance              *Instance
+	customCommandTemplate string
+	barmanBackup          *barmanBackup.Command
 }
+
+const (
+	CustomBackupCommandAnnotation = utils.AlphaMetadataNamespace + "/backupCommand"
+	CustomBackupTypeAnnotation    = utils.AlphaMetadataNamespace + "/backupType"
+)
 
 // NewBarmanBackupCommand initializes a BackupCommand object, taking a physical
 // backup using Barman Cloud
@@ -91,16 +101,56 @@ func NewBarmanBackupCommand(
 	}, nil
 }
 
+// NewCustomBackupCommand initializes a BackupCommand object using a shell
+// command provided through the alpha.cnpg.io/backupCommand annotation.
+func NewCustomBackupCommand(
+	cluster *apiv1.Cluster,
+	backup *apiv1.Backup,
+	client client.Client,
+	recorder record.EventRecorder,
+	instance *Instance,
+	log log.Logger,
+) (*BackupCommand, error) {
+	return &BackupCommand{
+		Cluster:               cluster,
+		Backup:                backup,
+		Client:                client,
+		Recorder:              recorder,
+		Env:                   os.Environ(),
+		Instance:              instance,
+		Log:                   log,
+		customCommandTemplate: GetCustomBackupCommand(cluster),
+	}, nil
+}
+
+// GetCustomBackupCommand returns the configured custom backup command template.
+func GetCustomBackupCommand(cluster *apiv1.Cluster) string {
+	if cluster == nil || cluster.Annotations == nil {
+		return ""
+	}
+
+	return strings.TrimSpace(cluster.Annotations[CustomBackupCommandAnnotation])
+}
+
 // Start initiates a backup for this instance using
 // barman-cloud-backup
 func (b *BackupCommand) Start(ctx context.Context) error {
 	contextLogger := log.FromContext(ctx)
 
-	b.setupBackupStatus()
+	if b.customCommandTemplate != "" {
+		b.setupCustomBackupStatus()
+	} else {
+		b.setupBackupStatus()
+	}
 
 	err := PatchBackupStatusAndRetry(ctx, b.Client, b.Backup)
 	if err != nil {
 		return fmt.Errorf("can't set backup as running: %v", err)
+	}
+
+	if b.customCommandTemplate != "" {
+		go b.run(ctx)
+		return nil
 	}
 
 	if err := ensureWalArchiveIsWorking(b.Instance); err != nil {
@@ -161,10 +211,16 @@ func (b *BackupCommand) run(ctx context.Context) {
 		_ = status.FlagBackupAsFailed(ctx, b.Client, b.Backup, b.Cluster, err)
 	}
 
-	b.backupMaintenance(ctx)
+	if b.customCommandTemplate == "" {
+		b.backupMaintenance(ctx)
+	}
 }
 
 func (b *BackupCommand) takeBackup(ctx context.Context) error {
+	if b.customCommandTemplate != "" {
+		return b.takeCustomBackup(ctx)
+	}
+
 	backupStatus := b.Backup.GetStatus()
 
 	b.Recorder.Event(b.Backup, "Normal", "Starting", "Backup started")
@@ -316,6 +372,123 @@ func (b *BackupCommand) setupBackupStatus() {
 		backupStatus.ServerName = b.Cluster.Name
 	}
 	backupStatus.Phase = apiv1.BackupPhaseRunning
+}
+
+func (b *BackupCommand) setupCustomBackupStatus() {
+	backupStatus := b.Backup.GetStatus()
+	now := metav1.Now()
+
+	backupStatus.BackupName = b.Backup.Name
+	backupStatus.BackupID = b.Backup.Name
+	backupStatus.ServerName = b.Cluster.Name
+	backupStatus.StartedAt = &now
+	backupStatus.Phase = apiv1.BackupPhaseRunning
+}
+
+func (b *BackupCommand) takeCustomBackup(ctx context.Context) error {
+	startedAt := time.Now()
+	backupStatus := b.Backup.GetStatus()
+
+	b.Recorder.Event(b.Backup, "Normal", "Starting", "Backup started")
+
+	if err := b.retryWithRefreshedCluster(ctx, func() error {
+		return status.PatchConditionsWithOptimisticLock(ctx, b.Client, b.Cluster, apiv1.BackupStartingCondition)
+	}); err != nil {
+		b.Log.Error(err, "Error changing backup condition (backup started)")
+	}
+
+	command := renderCustomBackupCommand(
+		b.customCommandTemplate,
+		b.Cluster,
+		b.Backup,
+		getCustomBackupType(b.Backup),
+	)
+	b.Log.Info("Running custom backup command",
+		"annotation", CustomBackupCommandAnnotation,
+		"backupTypeAnnotation", CustomBackupTypeAnnotation,
+		"backupType", getCustomBackupType(b.Backup),
+		"command", command,
+	)
+
+	cmd := exec.CommandContext(ctx, "/bin/sh", "-c", command) // #nosec G204
+	cmd.Env = os.Environ()
+	if b.Instance != nil && b.Instance.PgData != "" {
+		cmd.Dir = b.Instance.PgData
+	}
+	if err := execlog.RunBuffering(cmd, "custom-backup"); err != nil {
+		return fmt.Errorf("while running custom backup command: %w", err)
+	}
+
+	stoppedAt := time.Now()
+	backupStatus.SetAsCompleted()
+	backupStatus.BackupName = b.Backup.Name
+	backupStatus.BackupID = b.Backup.Name
+	backupStatus.StartedAt = &metav1.Time{Time: startedAt}
+	backupStatus.StoppedAt = &metav1.Time{Time: stoppedAt}
+
+	if err := PatchBackupStatusAndRetry(ctx, b.Client, b.Backup); err != nil {
+		b.Log.Error(err, "Can't set backup status as completed")
+	}
+
+	if err := b.retryWithRefreshedCluster(ctx, func() error {
+		return status.PatchConditionsWithOptimisticLock(ctx, b.Client, b.Cluster, apiv1.BackupSucceededCondition)
+	}); err != nil {
+		b.Log.Error(err, "Can't update the cluster with the completed backup data")
+	}
+
+	if err := b.retryWithRefreshedCluster(ctx, func() error {
+		origCluster := b.Cluster.DeepCopy()
+		b.Cluster.UpdateBackupTimes(apiv1.BackupMethodBarmanObjectStore, &startedAt, &stoppedAt)
+		if equality.Semantic.DeepEqual(origCluster.Status, b.Cluster.Status) {
+			return nil
+		}
+		return b.Client.Status().Patch(ctx, b.Cluster, client.MergeFrom(origCluster))
+	}); err != nil {
+		b.Log.Error(err, "while setting the firstRecoverabilityPoint and latestSuccessfulBackup")
+	}
+
+	b.Log.Info("Backup completed")
+	b.Recorder.Event(b.Backup, "Normal", "Completed", "Backup completed")
+	return nil
+}
+
+func getCustomBackupType(backup *apiv1.Backup) string {
+	if backup == nil || backup.Annotations == nil {
+		return "full"
+	}
+
+	backupType := strings.TrimSpace(backup.Annotations[CustomBackupTypeAnnotation])
+	if backupType == "" {
+		return "full"
+	}
+
+	return backupType
+}
+
+func renderCustomBackupCommand(commandTemplate string, cluster *apiv1.Cluster, backup *apiv1.Backup, backupType string) string {
+	clusterName := ""
+	clusterNamespace := ""
+	if cluster != nil {
+		clusterName = cluster.Name
+		clusterNamespace = cluster.Namespace
+	}
+
+	backupName := ""
+	if backup != nil {
+		backupName = backup.Name
+	}
+
+	return strings.NewReplacer(
+		"%%", "%",
+		"%t", shellQuote(backupType),
+		"%b", shellQuote(backupName),
+		"%c", shellQuote(clusterName),
+		"%n", shellQuote(clusterNamespace),
+	).Replace(commandTemplate)
+}
+
+func shellQuote(value string) string {
+	return "'" + strings.ReplaceAll(value, "'", "'\\''") + "'"
 }
 
 func assignBarmanBackupToBackup(backup *apiv1.Backup, barmanBackup *barmanCatalog.BarmanBackup) {

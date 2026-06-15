@@ -367,6 +367,11 @@ func (r *BackupReconciler) checkPrerequisites(
 		return nil, nil
 	}
 
+	if backup.Spec.Method == apiv1.BackupMethodBarmanObjectStore &&
+		postgres.GetCustomBackupCommand(&cluster) != "" {
+		return nil, nil
+	}
+
 	if cluster.Spec.Backup == nil {
 		const message = "cannot proceed with the backup as the cluster has no backup section"
 		return flagMissingPrerequisite(message, "ClusterHasBackupConfigured")
