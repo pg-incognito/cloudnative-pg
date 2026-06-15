@@ -30,6 +30,8 @@ import (
 	"github.com/cloudnative-pg/cloudnative-pg/pkg/utils"
 )
 
+const customBackupTypeAnnotation = utils.AlphaMetadataNamespace + "/backupType"
+
 // IsSuspended check if a scheduled backup has been suspended or not
 func (scheduledBackup ScheduledBackup) IsSuspended() bool {
 	if scheduledBackup.Spec.Suspend == nil {
@@ -100,6 +102,10 @@ func (scheduledBackup *ScheduledBackup) CreateBackup(name string) *Backup {
 
 	if v := scheduledBackup.Annotations[utils.BackupVolumeSnapshotDeadlineAnnotationName]; v != "" {
 		backup.Annotations[utils.BackupVolumeSnapshotDeadlineAnnotationName] = v
+	}
+
+	if v := scheduledBackup.Annotations[customBackupTypeAnnotation]; v != "" {
+		backup.Annotations[customBackupTypeAnnotation] = v
 	}
 
 	return &backup

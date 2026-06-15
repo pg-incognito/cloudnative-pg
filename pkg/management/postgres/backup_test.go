@@ -34,6 +34,7 @@ import (
 
 	apiv1 "github.com/cloudnative-pg/cloudnative-pg/api/v1"
 	"github.com/cloudnative-pg/cloudnative-pg/internal/scheme"
+	"github.com/cloudnative-pg/cloudnative-pg/pkg/utils"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -144,6 +145,62 @@ var _ = Describe("testing backup command", func() {
 		Expect(clusterCond.Reason).To(Equal(string(apiv1.ConditionReasonLastBackupFailed)))
 
 		Expect(backup.Status.Error).To(Equal(clusterCond.Message))
+	})
+})
+
+var _ = Describe("testing custom backup command", func() {
+	It("renders placeholders with shell quoting", func() {
+		cluster := &apiv1.Cluster{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "test-cluster",
+				Namespace: "test-namespace",
+			},
+		}
+		backup := &apiv1.Backup{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "backup-one",
+			},
+		}
+
+		result := renderCustomBackupCommand(
+			"pgbackrest --type=%t --name=%b --cluster=%c --namespace=%n --literal=%% backup",
+			cluster,
+			backup,
+			"incr",
+		)
+
+		Expect(result).To(Equal(
+			"pgbackrest --type='incr' --name='backup-one' --cluster='test-cluster' " +
+				"--namespace='test-namespace' --literal=% backup",
+		))
+	})
+
+	It("gets the custom backup command from cluster annotations", func() {
+		cluster := &apiv1.Cluster{
+			ObjectMeta: metav1.ObjectMeta{
+				Annotations: map[string]string{
+					CustomBackupCommandAnnotation: "  pgbackrest --type=%t backup  ",
+				},
+			},
+		}
+
+		Expect(GetCustomBackupCommand(cluster)).To(Equal("pgbackrest --type=%t backup"))
+	})
+
+	It("defaults the custom backup type to full", func() {
+		Expect(getCustomBackupType(&apiv1.Backup{})).To(Equal("full"))
+	})
+
+	It("gets the custom backup type from backup annotations", func() {
+		backup := &apiv1.Backup{
+			ObjectMeta: metav1.ObjectMeta{
+				Annotations: map[string]string{
+					utils.AlphaMetadataNamespace + "/backupType": "  incr  ",
+				},
+			},
+		}
+
+		Expect(getCustomBackupType(backup)).To(Equal("incr"))
 	})
 })
 

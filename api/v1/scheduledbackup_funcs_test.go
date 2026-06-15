@@ -56,6 +56,14 @@ var _ = Describe("Scheduled backup", func() {
 		Expect(backup.Annotations[utils.BackupVolumeSnapshotDeadlineAnnotationName]).To(BeEquivalentTo("20"))
 	})
 
+	It("should always inherit custom backup type while creating a backup", func() {
+		scheduledBackup.Annotations[customBackupTypeAnnotation] = "incr"
+		backup := scheduledBackup.CreateBackup("test")
+		Expect(backup).ToNot(BeNil())
+		Expect(backup.ObjectMeta.Name).To(BeEquivalentTo(backupName))
+		Expect(backup.Annotations[customBackupTypeAnnotation]).To(BeEquivalentTo("incr"))
+	})
+
 	It("properly creates a backup with annotations", func() {
 		annotations := make(map[string]string, 1)
 		annotations["test"] = "annotations"

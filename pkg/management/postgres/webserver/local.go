@@ -161,6 +161,18 @@ func (ws *localWebserverEndpoints) requestBackup(w http.ResponseWriter, r *http.
 
 	switch backup.Spec.Method {
 	case apiv1.BackupMethodBarmanObjectStore:
+		if postgres.GetCustomBackupCommand(cluster) != "" {
+			if err := ws.startCustomBackup(ctx, cluster, &backup); err != nil {
+				http.Error(
+					w,
+					fmt.Sprintf("error while requesting backup: %v", err.Error()),
+					http.StatusInternalServerError)
+				return
+			}
+			_, _ = fmt.Fprint(w, "OK")
+			return
+		}
+
 		if cluster.Spec.Backup == nil || cluster.Spec.Backup.BarmanObjectStore == nil {
 			http.Error(w, "Barman backup not configured in the cluster", http.StatusConflict)
 			return
@@ -213,6 +225,34 @@ func (ws *localWebserverEndpoints) startBarmanBackup(
 		"backupNamespace", backup.Name)
 
 	backupCommand, err := postgres.NewBarmanBackupCommand(
+		cluster,
+		backup,
+		ws.typedClient,
+		ws.eventRecorder,
+		ws.instance,
+		backupLog,
+	)
+	if err != nil {
+		return fmt.Errorf("while initializing backup: %w", err)
+	}
+
+	if err := backupCommand.Start(ctx); err != nil {
+		return fmt.Errorf("while starting backup: %w", err)
+	}
+
+	return nil
+}
+
+func (ws *localWebserverEndpoints) startCustomBackup(
+	ctx context.Context,
+	cluster *apiv1.Cluster,
+	backup *apiv1.Backup,
+) error {
+	backupLog := log.WithValues(
+		"backupName", backup.Name,
+		"backupNamespace", backup.Namespace)
+
+	backupCommand, err := postgres.NewCustomBackupCommand(
 		cluster,
 		backup,
 		ws.typedClient,
